@@ -24,7 +24,7 @@ export type BlockDevice = {
     isRootDisk: boolean;
     /** Partitions on this disk */
     partitions: BlockDevicePartition[];
-    /** All mountpoints across all partitions; useful for display */
+    /** All mountpoints of the disk's partitions and stacked volumes; useful for display */
     mountpoints: string[];
     /** True when the disk must NOT be selectable as an install target */
     blocked: boolean;
@@ -43,6 +43,9 @@ type LsblkEntry = {
     model?: string | null;
     rm?: boolean | string | null;
     pkname?: string | null;
+    kname?: string | null;
+    name?: string | null;
+    children?: LsblkEntry[] | null;
 };
 
 // lsblk sizes use decimal (SI, base-1000) units and are locale-formatted,
@@ -93,12 +96,76 @@ function extractMountpoints(entry: LsblkEntry): string[] {
     return entry.mountpoint ? [entry.mountpoint] : [];
 }
 
+/**
+ * Registers an alias (e.g. "/dev/sda" or "/dev/mapper/luks-...") pointing to an
+ * entry's canonical path. The first registration for a key wins, so canonical
+ * paths registered before alternative names take precedence.
+ */
+function registerAlias(aliasIndex: Map<string, string>, alias: string | null | undefined, canonicalPath: string) {
+    if (!alias || aliasIndex.has(alias)) return;
+    aliasIndex.set(alias, canonicalPath);
+}
+
+/**
+ * Resolves the parent path of an entry from its PKNAME. Device-mapper parents
+ * are referenced by kernel name (e.g. "dm-0") while their canonical path may be
+ * a /dev/mapper name, so both spellings are looked up in the alias index.
+ */
+function resolveParentPath(pkname: string | null | undefined, aliasIndex: Map<string, string>): string | null {
+    if (!pkname) return null;
+    return aliasIndex.get(`/dev/${pkname}`) ?? aliasIndex.get(`/dev/mapper/${pkname}`) ?? null;
+}
+
+/**
+ * Collects the mountpoints of every descendant of the given path, including
+ * stacked volumes (LUKS/LVM/RAID) below the partitions, by walking the parent
+ * links transitively.
+ */
+function collectDescendantMountpoints(
+    path: string,
+    childrenByPath: Map<string, string[]>,
+    pathToEntry: Map<string, LsblkEntry>,
+): string[] {
+    const mountpoints: string[] = [];
+
+    const queue = [...(childrenByPath.get(path) ?? [])];
+    while (queue.length > 0) {
+        const descendantPath = queue.shift()!;
+        const entry = pathToEntry.get(descendantPath);
+        if (entry) {
+            mountpoints.push(...extractMountpoints(entry));
+        }
+        queue.push(...(childrenByPath.get(descendantPath) ?? []));
+    }
+
+    return mountpoints;
+}
+
+/**
+ * lsblk nests entries in `children` regardless of -o, so the tree is flattened
+ * first; parent links (PKNAME) rebuild the hierarchy afterwards.
+ */
+function flattenEntries(entries: LsblkEntry[]): LsblkEntry[] {
+    const flattened: LsblkEntry[] = [];
+    const queue = [...entries];
+
+    while (queue.length > 0) {
+        const entry = queue.shift()!;
+        flattened.push(entry);
+        if (Array.isArray(entry.children)) {
+            queue.push(...entry.children);
+        }
+    }
+
+    return flattened;
+}
+
 async function execLsblk(): Promise<LsblkEntry[]> {
     try {
         const { stdout } = await execFileAsync("lsblk", [
             "-J",
             "-o",
-            "PATH,TYPE,SIZE,FSTYPE,MOUNTPOINTS,MODEL,RM,PKNAME",
+            "PATH,TYPE,SIZE,FSTYPE,MOUNTPOINTS,MODEL,RM,PKNAME,KNAME,NAME",
         ]);
         const parsed = JSON.parse(stdout) as { blockdevices?: LsblkEntry[] | null };
         return parsed.blockdevices ?? [];
@@ -143,26 +210,56 @@ function resolveRootDiskPath(
 /**
  * Enumerates whole-disk block devices with safety classification. Partitions of
  * each disk are included in `partitions`; loop and zram devices are skipped.
- * Disks hosting the running Linux system or any mounted filesystem are flagged
- * as `blocked` and must not be offered as install targets.
+ * Disks hosting the running Linux system or any mounted filesystem — including
+ * mounts of stacked volumes like LUKS or LVM below the partitions — are flagged
+ * as `blocked` and must not be offered as install targets. Merely containing
+ * unmounted crypto_LUKS/LVM2_member volumes does not block a disk.
  * @throws Error when lsblk or findmnt can't be executed or fail
  */
 export async function listBlockDevices(): Promise<BlockDevice[]> {
-    const [entries, rootSource] = await Promise.all([execLsblk(), getRootSource()]);
+    const [rawEntries, rootSource] = await Promise.all([execLsblk(), getRootSource()]);
+    const entries = flattenEntries(rawEntries);
 
-    // lsblk flattens the device tree when -o is used, so parent links (PKNAME) rebuild it
+    // Parent links (PKNAME) rebuild the tree over the flattened entries.
+    // Device-mapper entries can have a /dev/mapper path while their children reference
+    // them by kernel name (e.g. dm-0), so an alias index resolving both spellings is
+    // needed to keep parent chains intact.
+    const aliasIndex = new Map<string, string>();
     const diskPaths = new Set<string>();
     const parentByPath = new Map<string, string | null>();
+    const pathToEntry = new Map<string, LsblkEntry>();
+    const childrenByPath = new Map<string, string[]>();
 
     for (const entry of entries) {
         if (!entry.path) continue;
+
+        registerAlias(aliasIndex, entry.path, entry.path);
+        registerAlias(aliasIndex, entry.kname ? `/dev/${entry.kname}` : null, entry.path);
+        registerAlias(aliasIndex, entry.name ? `/dev/mapper/${entry.name}` : null, entry.path);
+
+        pathToEntry.set(entry.path, entry);
         if (entry.type === "disk" && !entry.path.startsWith("/dev/zram")) {
             diskPaths.add(entry.path);
         }
-        parentByPath.set(entry.path, entry.pkname ? `/dev/${entry.pkname}` : null);
     }
 
-    const rootDiskPath = resolveRootDiskPath(rootSource, diskPaths, parentByPath);
+    for (const entry of entries) {
+        if (!entry.path) continue;
+
+        const parentPath = resolveParentPath(entry.pkname, aliasIndex);
+        parentByPath.set(entry.path, parentPath);
+
+        if (parentPath) {
+            const children = childrenByPath.get(parentPath) ?? [];
+            children.push(entry.path);
+            childrenByPath.set(parentPath, children);
+        }
+    }
+
+    // findmnt may report kernel names like /dev/dm-0 while lsblk lists /dev/mapper
+    // paths, so normalize the root source to its canonical entry path first
+    const canonicalRootSource = (rootSource ? aliasIndex.get(rootSource) : undefined) ?? rootSource ?? null;
+    const rootDiskPath = resolveRootDiskPath(canonicalRootSource, diskPaths, parentByPath);
     if (rootSource && !rootDiskPath) {
         console.warn(`blockdevices: could not resolve root source '${rootSource}' to a physical disk`);
     }
@@ -181,7 +278,9 @@ export async function listBlockDevices(): Promise<BlockDevice[]> {
                 sizeBytes: parseLsblkSize(e.size),
             }));
 
-        const mountpoints = partitions.flatMap(partition => partition.mountpoints);
+        // Stacked-volume mounts (LUKS/LVM/RAID) below the partitions count as well,
+        // while unmounted crypto_LUKS/LVM2_member content alone stays selectable
+        const mountpoints = collectDescendantMountpoints(entry.path, childrenByPath, pathToEntry);
         const isRootDisk = entry.path === rootDiskPath;
 
         let blockedReason: string | null = null;
