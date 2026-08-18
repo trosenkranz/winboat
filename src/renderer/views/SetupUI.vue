@@ -1207,6 +1207,7 @@ function install() {
         ramGB: ramGB.value,
         installFolder: installFolder.value,
         diskSpaceGB: diskSpaceGB.value,
+        diskMode: "image",
         username: username.value,
         password: password.value,
         sharedFolderPath: folderSharing.value ? sharedFolderPath.value : undefined,

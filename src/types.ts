@@ -9,6 +9,9 @@ export type Specs = {
     freeRDP3Installed: boolean;
 };
 
+/** How the Windows disk is backed for an installation */
+export type DiskMode = "image" | "device";
+
 export type InstallConfiguration = {
     windowsVersion: WindowsVersionKey;
     windowsLanguage: string;
@@ -16,6 +19,10 @@ export type InstallConfiguration = {
     ramGB: number;
     installFolder: string;
     diskSpaceGB: number;
+    /** Target mode for the Windows disk; defaults to "image" in the setup UI */
+    diskMode: DiskMode;
+    /** Host path of the physical disk to install to, only meaningful when diskMode is "device" */
+    diskDevicePath?: string;
     username: string;
     password: string;
     customIsoPath?: string;
