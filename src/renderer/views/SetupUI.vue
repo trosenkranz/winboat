@@ -527,6 +527,27 @@
                             will be able to change these settings later on if needed.
                         </p>
 
+                        <x-checkbox class="my-2" @toggle="expertSettings = !expertSettings" :toggled="expertSettings">
+                            <x-label><strong>Expert settings</strong></x-label>
+                            <x-label class="text-gray-400">
+                                Reveal advanced storage options, like installing Windows to a physical drive
+                            </x-label>
+                        </x-checkbox>
+
+                        <div v-if="expertSettings">
+                            <label for="select-storage-type" class="text-sm text-neutral-400">Storage Type</label>
+                            <x-select @change="handleDiskModeChange" class="w-fit mt-2">
+                                <x-menu>
+                                    <x-menuitem value="image" :toggled="diskMode === 'image'">
+                                        <x-label>Virtual disk (image file)</x-label>
+                                    </x-menuitem>
+                                    <x-menuitem value="device" :toggled="diskMode === 'device'">
+                                        <x-label>Physical drive</x-label>
+                                    </x-menuitem>
+                                </x-menu>
+                            </x-select>
+                        </div>
+
                         <div class="flex flex-col gap-6">
                             <div>
                                 <label for="select-cpu-cores" class="text-sm text-neutral-400">Select CPU Cores</label>
@@ -584,7 +605,7 @@
                                 </div>
                             </div>
 
-                            <div>
+                            <div v-if="diskMode === 'image'">
                                 <label for="select-disk" class="text-sm text-neutral-400">
                                     Select Disk Size
                                     <span
@@ -617,11 +638,127 @@
                                     <x-label>{{ diskSpaceGB }} GB</x-label>
                                 </div>
                             </div>
+
+                            <div v-else class="flex flex-col gap-4">
+                                <div class="flex flex-row items-center gap-2">
+                                    <label for="select-physical-disk" class="text-sm text-neutral-400">
+                                        Select Physical Drive
+                                    </label>
+                                    <Icon
+                                        icon="mdi:refresh"
+                                        class="size-4 cursor-pointer text-neutral-400 hover:text-white"
+                                        :class="{ 'animate-spin': loadingDevices }"
+                                        @click="refreshBlockDevices"
+                                    ></Icon>
+                                </div>
+
+                                <div v-if="devicesError" class="text-red-400 text-sm font-semibold">
+                                    <Icon icon="line-md:alert" class="inline size-4 -translate-y-0.5"></Icon>
+                                    {{ devicesError }}
+                                </div>
+
+                                <div v-else class="flex flex-col gap-2 max-h-56 overflow-y-auto">
+                                    <div v-if="loadingDevices" class="text-sm text-gray-400 flex items-center gap-2">
+                                        <x-throbber class="size-4"></x-throbber>
+                                        Loading drives...
+                                    </div>
+                                    <div
+                                        v-for="device in blockDevices"
+                                        :key="device.path"
+                                        class="flex flex-row items-center gap-3 rounded-lg border px-4 py-2"
+                                        :class="[
+                                            device.path === selectedDiskPath
+                                                ? 'border-violet-400 bg-violet-400/10'
+                                                : 'border-neutral-700 bg-neutral-800',
+                                            device.blocked
+                                                ? 'opacity-50 cursor-not-allowed'
+                                                : 'cursor-pointer hover:border-violet-400/50',
+                                        ]"
+                                        @click="openDangerModal(device)"
+                                    >
+                                        <Icon
+                                            :icon="device.isRemovable ? 'mdi:usb' : 'mdi:harddisk'"
+                                            class="size-5 text-neutral-400"
+                                        ></Icon>
+                                        <div class="flex flex-col">
+                                            <span class="text-sm text-white">
+                                                <span class="font-mono">{{ device.path }}</span>
+                                                <span v-if="device.model" class="text-gray-400">
+                                                    — {{ device.model }}
+                                                </span>
+                                                <span
+                                                    v-if="device.isRemovable"
+                                                    class="ml-2 text-xs text-neutral-400 bg-neutral-700 rounded-full px-2 pb-0.5"
+                                                >
+                                                    Removable
+                                                </span>
+                                            </span>
+                                            <span v-if="device.blocked" class="text-xs text-red-400">
+                                                {{ device.blockedReason }}
+                                            </span>
+                                        </div>
+                                        <span class="ml-auto text-sm text-gray-300">{{ device.sizeGB }} GB</span>
+                                    </div>
+                                </div>
+
+                                <div v-if="selectedDisk" class="text-sm text-gray-300">
+                                    Selected: <span class="font-mono text-white">{{ selectedDiskSummary }}</span> — a
+                                    fresh Windows installation will be placed on this drive
+                                </div>
+
+                                <div
+                                    v-if="deviceSelectionErrors.length"
+                                    class="text-red-400 text-sm font-semibold space-y-1"
+                                >
+                                    <div v-for="error in deviceSelectionErrors" :key="error">
+                                        <Icon icon="line-md:alert" class="inline size-4 -translate-y-0.5"></Icon>
+                                        {{ error }}
+                                    </div>
+                                </div>
+
+                                <!-- Rootless Podman needs a udev rule for block device access -->
+                                <div
+                                    v-if="containerRuntime === ContainerRuntimes.PODMAN"
+                                    class="bg-neutral-800 rounded-lg p-4 flex flex-col gap-2"
+                                >
+                                    <span class="text-sm text-neutral-400">
+                                        Rootless Podman needs your user to have access to the selected drive. Create
+                                        <span class="font-mono bg-neutral-700 rounded-md px-0.5"
+                                            >/etc/udev/rules.d/99-winboat-disk.rules</span
+                                        >
+                                        with the following rule, then apply it:
+                                    </span>
+                                    <div class="flex flex-row items-center gap-2">
+                                        <code class="font-mono text-xs bg-neutral-700 rounded-md px-2 py-1 break-all">
+                                            {{ udevRuleLine }}
+                                        </code>
+                                        <x-button class="!rounded-lg px-2" @click="copyUdevRule">
+                                            {{ udevRuleCopied ? "Copied" : "Copy" }}
+                                        </x-button>
+                                    </div>
+                                    <code class="font-mono text-xs bg-neutral-700 rounded-md px-2 py-1">
+                                        sudo udevadm control --reload-rules
+                                        <br />
+                                        {{ udevTriggerCommand }}
+                                    </code>
+                                    <div class="flex flex-row items-center gap-3">
+                                        <x-button class="px-4" @click="checkPodmanDeviceAccess">Check access</x-button>
+                                        <span v-if="podmanAccessOk === true" class="text-sm text-green-500">
+                                            ✔ Access granted
+                                        </span>
+                                        <span v-else-if="podmanAccessOk === false" class="text-sm text-red-500">
+                                            ✘ No read/write access yet
+                                        </span>
+                                    </div>
+                                </div>
+                            </div>
                         </div>
 
                         <div class="flex flex-row gap-4 mt-6">
                             <x-button class="px-6" @click="currentStepIdx--">Back</x-button>
-                            <x-button toggled class="px-6" @click="currentStepIdx++">Next</x-button>
+                            <x-button toggled class="px-6" @click="currentStepIdx++" :disabled="!hardwareStepValid">
+                                Next
+                            </x-button>
                         </div>
                     </div>
 
@@ -715,8 +852,8 @@
                                     <span class="text-base text-white">{{ ramGB }} GB</span>
                                 </div>
                                 <div class="flex flex-col">
-                                    <span class="text-sm text-gray-400">Disk Size</span>
-                                    <span class="text-base text-white">{{ diskSpaceGB }} GB</span>
+                                    <span class="text-sm text-gray-400">{{ reviewStorageLabel }}</span>
+                                    <span class="text-base text-white">{{ reviewStorageValue }}</span>
                                 </div>
                                 <div class="flex flex-col">
                                     <span class="text-sm text-gray-400">Username</span>
@@ -821,6 +958,51 @@
                 </div>
             </Transition>
         </div>
+
+        <!-- Danger confirmation modal for physical drive installs -->
+        <div v-if="showDangerModal" class="fixed inset-0 z-50 flex items-center justify-center">
+            <div class="absolute inset-0 bg-black/70" @click="cancelDangerModal"></div>
+            <div class="relative bg-neutral-800 rounded-lg shadow-lg p-6 w-[640px] max-w-[90vw] flex flex-col gap-4">
+                <h2 class="text-2xl font-semibold text-red-500 flex items-center gap-2 m-0">
+                    <Icon icon="line-md:alert" class="size-7"></Icon>
+                    Danger — All data on this drive will be lost
+                </h2>
+                <p class="text-base text-gray-300 m-0">
+                    Windows will be installed fresh onto
+                    <span class="font-mono text-white">{{ pendingDiskDescription }}</span
+                    >. <b class="text-red-400">All data on this drive will be destroyed, irreversibly.</b>
+                </p>
+                <div class="bg-neutral-900 rounded-lg p-4">
+                    <span class="text-sm text-neutral-400">Detected existing content:</span>
+                    <ul v-if="pendingDisk?.partitions.length" class="list-none p-0 m-0 mt-2 flex flex-col gap-1">
+                        <li
+                            v-for="partition in pendingDisk?.partitions"
+                            :key="partition.path"
+                            class="text-sm text-gray-300"
+                        >
+                            <span class="font-mono">{{ partition.path }}</span>
+                            — {{ partition.fstype || "unknown filesystem" }} —
+                            {{ formatPartitionSize(partition.sizeBytes) }}
+                        </li>
+                    </ul>
+                    <span v-else class="block mt-2 text-sm text-gray-400">
+                        No existing partitions detected. Any raw data on the drive will still be overwritten.
+                    </span>
+                </div>
+                <x-checkbox @toggle="dangerAckChecked = !dangerAckChecked" :toggled="dangerAckChecked">
+                    <x-label><strong>I understand the danger</strong></x-label>
+                    <x-label class="text-gray-400">
+                        I want to install Windows to this drive and erase everything on it
+                    </x-label>
+                </x-checkbox>
+                <div class="flex flex-row justify-end gap-4">
+                    <x-button class="px-6" @click="cancelDangerModal">Cancel</x-button>
+                    <x-button toggled class="px-6" :disabled="!dangerAckChecked" @click="confirmDangerModal">
+                        Confirm
+                    </x-button>
+                </div>
+            </div>
+        </div>
         <div class="absolute gradient-bg left-[50%] top-[50%] translate-x-[-50%] translate-y-[-50%] -z-10"></div>
     </div>
 </template>
@@ -830,7 +1012,7 @@ import { Icon } from "@iconify/vue";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import { computedAsync } from "@vueuse/core";
-import { InstallConfiguration, Specs } from "../../types";
+import { DiskMode, InstallConfiguration, Specs } from "../../types";
 import { getSpecs, getMemoryInfo, defaultSpecs, satisfiesPrequisites, type MemoryInfo } from "../lib/specs";
 import {
     MIN_HOST_RAM_GB,
@@ -847,6 +1029,7 @@ import { setIntervalImmediately } from "../utils/interval";
 import license from "../assets/LICENSE.txt?raw";
 import { ContainerRuntimes, getContainerSpecs, type ContainerSpecs } from "../lib/containers/common";
 import { WinboatConfig } from "../lib/config";
+import { listBlockDevices, type BlockDevice } from "../lib/blockdevices";
 
 const path: typeof import("path") = require("node:path");
 const electron: typeof import("electron") = require("electron").remote || require("@electron/remote");
@@ -949,6 +1132,18 @@ const ramGB = ref(RECOMMENDED_VM_RAM_GB);
 const memoryInfo = ref<MemoryInfo>({ totalGB: 0, availableGB: 0 });
 const memoryInterval = ref<NodeJS.Timeout | null>(null);
 const diskSpaceGB = ref(32);
+const expertSettings = ref(false);
+const diskMode = ref<DiskMode>("image");
+const blockDevices = ref<BlockDevice[]>([]);
+const loadingDevices = ref(false);
+const devicesError = ref<string | null>(null);
+const selectedDiskPath = ref<string | null>(null);
+const dangerAcknowledged = ref(false);
+const showDangerModal = ref(false);
+const pendingDisk = ref<BlockDevice | null>(null);
+const dangerAckChecked = ref(false);
+const podmanAccessOk = ref<boolean | null>(null);
+const udevRuleCopied = ref(false);
 const username = ref("winboat");
 const password = ref("");
 const confirmPassword = ref("");
@@ -1005,6 +1200,16 @@ watch(folderSharing, (newValue) => {
     if (newValue && !sharedFolderPath.value) {
         sharedFolderPath.value = os.homedir();
     }
+});
+
+// Leaving expert settings hides the physical drive option and restores the default storage mode
+watch(expertSettings, enabled => {
+    if (enabled) return;
+
+    diskMode.value = "image";
+    selectedDiskPath.value = null;
+    dangerAcknowledged.value = false;
+    podmanAccessOk.value = null;
 });
 
 async function refreshPrerequisites() {
@@ -1199,6 +1404,147 @@ function selectSharedFolder() {
         });
 }
 
+/* ---- Physical drive (block device) install support ---- */
+
+const selectedDisk = computed(() => blockDevices.value.find(device => device.path === selectedDiskPath.value) ?? null);
+
+const selectedDiskSummary = computed(() => describeDisk(selectedDisk.value));
+
+const linuxUsername = os.userInfo().username;
+
+const udevRuleLine = computed(() =>
+    selectedDisk.value
+        ? `ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="${path.basename(selectedDisk.value.path)}", OWNER="${linuxUsername}", GROUP="disk", MODE="0660"`
+        : "",
+);
+
+const udevTriggerCommand = computed(() =>
+    selectedDisk.value ? `sudo udevadm trigger --name-match=${path.basename(selectedDisk.value.path)}` : "",
+);
+
+const pendingDiskDescription = computed(() => describeDisk(pendingDisk.value));
+
+const deviceSelectionErrors = computed(() => {
+    const errors: string[] = [];
+    const disk = selectedDisk.value;
+
+    if (diskMode.value !== "device" || !disk) return errors;
+
+    if (disk.sizeGB < MIN_DISK_GB) {
+        errors.push(`The selected drive is too small. At least ${MIN_DISK_GB} GB is required.`);
+    }
+
+    if (containerRuntime.value === ContainerRuntimes.PODMAN && podmanAccessOk.value === false) {
+        errors.push("WinBoat has no read/write access to the selected drive. Apply the udev rule and re-check access.");
+    }
+
+    return errors;
+});
+
+// Whether the hardware configuration step may be left as configured
+const hardwareStepValid = computed(() => {
+    if (diskMode.value === "image") return true;
+
+    if (!selectedDisk.value || !dangerAcknowledged.value) return false;
+    if (selectedDisk.value.sizeGB < MIN_DISK_GB) return false;
+    // The Docker daemon accesses the device as root, rootless Podman does not
+    if (containerRuntime.value === ContainerRuntimes.PODMAN && podmanAccessOk.value === false) return false;
+
+    return true;
+});
+
+const reviewStorageLabel = computed(() => (diskMode.value === "device" ? "Disk" : "Disk Size"));
+
+const reviewStorageValue = computed(() => {
+    if (diskMode.value === "device" && selectedDisk.value) {
+        const disk = selectedDisk.value;
+        return `${disk.path} — ${disk.sizeGB} GB physical drive${disk.model ? ` (${disk.model})` : ""}`;
+    }
+
+    return `${diskSpaceGB.value} GB`;
+});
+
+async function refreshBlockDevices() {
+    loadingDevices.value = true;
+    devicesError.value = null;
+
+    try {
+        blockDevices.value = await listBlockDevices();
+    } catch (e) {
+        devicesError.value = e instanceof Error ? e.message : String(e);
+    } finally {
+        loadingDevices.value = false;
+    }
+}
+
+function handleDiskModeChange(e: CustomEvent<{ newValue: DiskMode }>) {
+    diskMode.value = e.detail.newValue;
+    // Switching modes invalidates a previous danger confirmation
+    dangerAcknowledged.value = false;
+    podmanAccessOk.value = null;
+
+    if (e.detail.newValue === "device") void refreshBlockDevices();
+}
+
+function openDangerModal(device: BlockDevice) {
+    if (device.blocked) return;
+
+    pendingDisk.value = device;
+    dangerAckChecked.value = false;
+    showDangerModal.value = true;
+}
+
+function cancelDangerModal() {
+    showDangerModal.value = false;
+    pendingDisk.value = null;
+}
+
+function confirmDangerModal() {
+    if (!pendingDisk.value || !dangerAckChecked.value) return;
+
+    selectedDiskPath.value = pendingDisk.value.path;
+    dangerAcknowledged.value = true;
+    showDangerModal.value = false;
+    pendingDisk.value = null;
+
+    // Populate the access state right away for rootless Podman users
+    if (containerRuntime.value === ContainerRuntimes.PODMAN) checkPodmanDeviceAccess();
+}
+
+function checkPodmanDeviceAccess() {
+    if (!selectedDiskPath.value) return;
+
+    try {
+        fs.accessSync(selectedDiskPath.value, fs.constants.W_OK | fs.constants.R_OK);
+        podmanAccessOk.value = true;
+    } catch (e) {
+        console.error("Physical drive access check failed:", e);
+        podmanAccessOk.value = false;
+    }
+}
+
+async function copyUdevRule() {
+    if (!udevRuleLine.value) return;
+
+    try {
+        await navigator.clipboard.writeText(udevRuleLine.value);
+        udevRuleCopied.value = true;
+        setTimeout(() => (udevRuleCopied.value = false), 2000);
+    } catch (e) {
+        console.error("Failed to copy udev rule to clipboard:", e);
+    }
+}
+
+function formatPartitionSize(sizeBytes: number): string {
+    if (sizeBytes >= 1e9) return `${Math.round(sizeBytes / 1e9)} GB`;
+    return `${Math.round(sizeBytes / 1e6)} MB`;
+}
+
+function describeDisk(disk: BlockDevice | null): string {
+    if (!disk) return "";
+    return `${disk.path} (${disk.sizeGB} GB${disk.model ? `, ${disk.model}` : ""})`;
+}
+
 function install() {
     const installConfig: InstallConfiguration = {
         windowsVersion: windowsVersion.value,
@@ -1207,7 +1553,8 @@ function install() {
         ramGB: ramGB.value,
         installFolder: installFolder.value,
         diskSpaceGB: diskSpaceGB.value,
-        diskMode: "image",
+        diskMode: diskMode.value,
+        ...(diskMode.value === "device" && selectedDisk.value ? { diskDevicePath: selectedDisk.value.path } : {}),
         username: username.value,
         password: password.value,
         sharedFolderPath: folderSharing.value ? sharedFolderPath.value : undefined,
