@@ -679,6 +679,15 @@ export class Winboat {
             }
         }
 
+        // 3a. A physical disk install keeps its Windows data on the disk itself, remind the user
+        const diskDeviceEntry = compose.services.windows.devices.find(device => device.split(":").includes("/disk1"));
+        if (diskDeviceEntry) {
+            const diskDevicePath = diskDeviceEntry.split(":").at(0) ?? diskDeviceEntry;
+            const diskReminder = `Physical disk installation detected: ${diskDevicePath} was not modified and still contains the Windows installation. Repartition or reformat the disk manually if you want to reuse it for something else.`;
+            console.info(diskReminder);
+            logger.info(diskReminder);
+        }
+
         // 4. Remove WinBoat directory
         fs.rmSync(WINBOAT_DIR, { recursive: true, force: true });
         console.info(`Removed ${WINBOAT_DIR}`);
