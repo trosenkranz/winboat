@@ -1251,6 +1251,10 @@ function stopPrerequisitePolling() {
 function handleContainerRuntimeChange(e: CustomEvent<{ newValue: ContainerRuntimes }>) {
     containerSpecs.value = undefined;
     containerRuntime.value = e.detail.newValue;
+    podmanAccessOk.value = null;
+    if (diskMode.value === "device" && selectedDiskPath.value) {
+        checkPodmanDeviceAccess();
+    }
     void refreshPrerequisites();
 }
 
@@ -1434,7 +1438,11 @@ const deviceSelectionErrors = computed(() => {
         errors.push(`The selected drive is too small. At least ${MIN_DISK_GB} GB is required.`);
     }
 
-    if (containerRuntime.value === ContainerRuntimes.PODMAN && podmanAccessOk.value === false) {
+    if (disk.blocked) {
+        errors.push(`The selected drive can no longer be used: ${disk.blockedReason ?? "it is no longer safe to use"}`);
+    }
+
+    if (containerRuntime.value === ContainerRuntimes.PODMAN && podmanAccessOk.value !== true) {
         errors.push("WinBoat has no read/write access to the selected drive. Apply the udev rule and re-check access.");
     }
 
@@ -1446,9 +1454,10 @@ const hardwareStepValid = computed(() => {
     if (diskMode.value === "image") return true;
 
     if (!selectedDisk.value || !dangerAcknowledged.value) return false;
+    if (selectedDisk.value.blocked) return false;
     if (selectedDisk.value.sizeGB < MIN_DISK_GB) return false;
     // The Docker daemon accesses the device as root, rootless Podman does not
-    if (containerRuntime.value === ContainerRuntimes.PODMAN && podmanAccessOk.value === false) return false;
+    if (containerRuntime.value === ContainerRuntimes.PODMAN && podmanAccessOk.value !== true) return false;
 
     return true;
 });
@@ -1465,6 +1474,9 @@ const reviewStorageValue = computed(() => {
 });
 
 async function refreshBlockDevices() {
+    // Snapshot the selection before refreshing so a swapped drive gets detected
+    const previousSelection = blockDevices.value.find(device => device.path === selectedDiskPath.value) ?? null;
+
     loadingDevices.value = true;
     devicesError.value = null;
 
@@ -1474,6 +1486,26 @@ async function refreshBlockDevices() {
         devicesError.value = e instanceof Error ? e.message : String(e);
     } finally {
         loadingDevices.value = false;
+    }
+
+    if (!selectedDiskPath.value) return;
+
+    const refreshedSelection = blockDevices.value.find(device => device.path === selectedDiskPath.value) ?? null;
+
+    if (!refreshedSelection) {
+        // The drive is gone; the gate already closes via a null selectedDisk
+        dangerAcknowledged.value = false;
+        return;
+    }
+
+    if (
+        previousSelection &&
+        (previousSelection.model !== refreshedSelection.model ||
+            previousSelection.sizeBytes !== refreshedSelection.sizeBytes)
+    ) {
+        // A different drive now occupies the same path, so the confirmation is stale
+        dangerAcknowledged.value = false;
+        podmanAccessOk.value = null;
     }
 }
 

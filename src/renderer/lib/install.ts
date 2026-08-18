@@ -7,6 +7,7 @@ import { Winboat } from "./winboat";
 import { ContainerManager } from "./containers/container";
 import { WinboatConfig } from "./config";
 import { createContainer } from "./containers/common";
+import { getBlockDevice } from "./blockdevices";
 
 const fs: typeof import("fs") = require("fs");
 const path: typeof import("path") = require("path");
@@ -88,6 +89,18 @@ export class InstallManager {
         // physical block device passed through to the container
         if (this.conf.diskMode === "device") {
             const devicePath = validateDiskDevicePath(this.conf.diskDevicePath);
+
+            // Re-validate against the current system state; the drive may have been
+            // unplugged or become unsafe since it was selected in the setup UI
+            const device = await getBlockDevice(devicePath);
+            if (!device) {
+                throw new Error(`The physical drive '${devicePath}' is no longer present on this system`);
+            }
+            if (device.blocked) {
+                throw new Error(
+                    `The physical drive '${devicePath}' must not be used as an install target: ${device.blockedReason}`,
+                );
+            }
 
             // The container formats the device mapped to /disk1 and uses it as the
             // main drive; its size is fixed by hardware, so DISK_SIZE is dropped
@@ -373,9 +386,9 @@ const PARTITION_NAME_REGEXES = [/^(sd[a-z]+|hd[a-z]+|vd[a-z]+)\d+$/, /^nvme\d+n\
 
 /**
  * Best-effort sanity check that the given path refers to a whole-disk block
- * device (e.g. /dev/sdb or /dev/nvme0n1) rather than a partition. The
- * authoritative safety classification happens in the setup UI before the
- * installer runs; this guard only catches misconfiguration early.
+ * device (e.g. /dev/sdb or /dev/nvme0n1) rather than a partition. Presence and
+ * the authoritative safety classification are re-checked against the current
+ * system state by createComposeFile() via getBlockDevice().
  * @returns The validated path
  * @throws Error when the path is missing, not under /dev/, or looks like a partition
  */
