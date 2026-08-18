@@ -83,7 +83,31 @@ export class InstallManager {
 
         composeContent.services.windows.environment.RAM_SIZE = `${this.conf.ramGB}G`;
         composeContent.services.windows.environment.CPU_CORES = `${this.conf.cpuCores}`;
-        composeContent.services.windows.environment.DISK_SIZE = `${this.conf.diskSpaceGB}G`;
+
+        // Primary disk configuration: either a virtual disk image (default) or a
+        // physical block device passed through to the container
+        if (this.conf.diskMode === "device") {
+            const devicePath = validateDiskDevicePath(this.conf.diskDevicePath);
+
+            // The container formats the device mapped to /disk1 and uses it as the
+            // main drive; its size is fixed by hardware, so DISK_SIZE is dropped
+            const deviceEntry = `${devicePath}:/disk1`;
+            const devices = composeContent.services.windows.devices;
+
+            if (!devices.includes(deviceEntry)) {
+                devices.push(deviceEntry);
+            }
+
+            delete (composeContent.services.windows.environment as { DISK_SIZE?: string }).DISK_SIZE;
+
+            // Ensure device access is allowed regardless of the runtime template's default
+            composeContent.services.windows.privileged = true;
+
+            logger.info(`Installing to physical disk '${devicePath}' mapped to /disk1 (device mode)`);
+        } else {
+            composeContent.services.windows.environment.DISK_SIZE = `${this.conf.diskSpaceGB}G`;
+        }
+
         composeContent.services.windows.environment.VERSION = this.conf.windowsVersion;
         composeContent.services.windows.environment.LANGUAGE = this.conf.windowsLanguage;
         composeContent.services.windows.environment.USERNAME = this.conf.username;
@@ -342,6 +366,39 @@ function findStorageFolderPath(containerRuntime: ContainerManager): string | nul
 }
 
 /**
+ * Basename patterns identifying a partition rather than a whole disk
+ * (e.g. sda1, nvme0n1p2, mmcblk0p3); whole disks like nvme0n1 stay valid.
+ */
+const PARTITION_NAME_REGEXES = [/^(sd[a-z]+|hd[a-z]+|vd[a-z]+)\d+$/, /^nvme\d+n\d+p\d+$/, /^mmcblk\d+p\d+$/];
+
+/**
+ * Best-effort sanity check that the given path refers to a whole-disk block
+ * device (e.g. /dev/sdb or /dev/nvme0n1) rather than a partition. The
+ * authoritative safety classification happens in the setup UI before the
+ * installer runs; this guard only catches misconfiguration early.
+ * @returns The validated path
+ * @throws Error when the path is missing, not under /dev/, or looks like a partition
+ */
+function validateDiskDevicePath(devicePath: string | undefined): string {
+    if (!devicePath) {
+        throw new Error("diskMode is 'device' but no diskDevicePath was provided");
+    }
+
+    if (!path.isAbsolute(devicePath) || !devicePath.startsWith("/dev/")) {
+        throw new Error(`'${devicePath}' is not a block device path under /dev/`);
+    }
+
+    const name = path.basename(devicePath);
+    if (PARTITION_NAME_REGEXES.some(regex => regex.test(name))) {
+        throw new Error(
+            `'${devicePath}' looks like a partition; WinBoat can only install to a whole disk like /dev/sdb`,
+        );
+    }
+
+    return devicePath;
+}
+
+/**
  * Checks whether a Windows disk image (e.g. `data.img`, `data2.img`, `data.qcow2`)
  * exists inside the given storage folder.
  */
@@ -352,6 +409,23 @@ function hasWindowsDiskImage(storageFolder: string): boolean {
         return fs.readdirSync(storageFolder).some(entry => /^data\d*\.(img|qcow2)$/i.test(entry));
     } catch (e) {
         logger.error(`Failed to read storage folder at '${storageFolder}'`);
+        logger.error(e);
+        return false;
+    }
+}
+
+/**
+ * Checks whether the compose file passes a physical disk through to the
+ * container as the main drive (device entries like "/dev/sdb:/disk1" or "/disk1").
+ */
+function hasDiskDeviceMapping(containerRuntime: ContainerManager): boolean {
+    if (!fs.existsSync(containerRuntime.composeFilePath)) return false;
+
+    try {
+        const compose = Winboat.readCompose(containerRuntime.composeFilePath);
+        return compose.services.windows.devices.some(device => device.split(":").includes("/disk1"));
+    } catch (e) {
+        logger.error("Failed to read compose file while looking for a disk device mapping");
         logger.error(e);
         return false;
     }
@@ -379,10 +453,20 @@ export async function isInstalled(): Promise<boolean> {
     // Check the installation for existing files
     const storageFolder = findStorageFolderPath(containerRuntime);
     if (storageFolder && !hasWindowsDiskImage(storageFolder)) {
-        logger.warn(
-            `Found a WinBoat compose file, but no Windows disk image was found in the storage folder at '${storageFolder}'. Not attempting to recreate the container.`,
+        // Installs to a physical disk have no disk image in the storage folder,
+        // the device mapping in the compose file is the installation artifact
+        if (!hasDiskDeviceMapping(containerRuntime)) {
+            logger.warn(
+                `Found a WinBoat compose file, but no Windows disk image was found in the storage folder at '${storageFolder}'. Not attempting to recreate the container.`,
+            );
+            return false;
+        }
+
+        logger.info(
+            "WinBoat container is missing but a physical disk installation was found in the compose file, attempting to recreate the container...",
         );
-        return false;
+
+        return true;
     }
 
     logger.info(
